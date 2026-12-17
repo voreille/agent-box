@@ -1,0 +1,4 @@
+# Avoid ever sending local .env secrets or project files to the Docker build.
+**
+!Dockerfile
+!uv-shim.sh

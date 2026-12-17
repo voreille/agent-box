@@ -1,0 +1,399 @@
+#!/usr/bin/env bash
+# Rootless, project-scoped Docker runner for Claude, OpenCode, Codex and Antigravity.
+# Invoke as agent-box AGENT [args], or with a matching -box launcher symlink.
+set -euo pipefail
+
+die() { printf 'agent-box: %s\n' "$*" >&2; exit 1; }
+warn() { printf 'agent-box: warning: %s\n' "$*" >&2; }
+expand_home() {
+  local value="$1"
+  value="${value/#\~/$HOME}"
+  value="${value//\$\{HOME\}/$HOME}"
+  value="${value//\$HOME/$HOME}"
+  printf '%s' "$value"
+}
+trim() {
+  local value="$1"
+  value="${value#"${value%%[![:space:]]*}"}"
+  value="${value%"${value##*[![:space:]]}"}"
+  printf '%s' "$value"
+}
+
+SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
+
+usage() {
+  cat <<'USAGE'
+Usage:
+  agent-box claude|opencode|codex|antigravity [agent arguments]
+  agent-claude-box [Claude arguments]  # always new agent-box; protects legacy claude-box
+  claude-box [Claude arguments]        # only if no older launcher exists
+  antigravity-box [Antigravity arguments]
+  opencode-box [OpenCode arguments]
+  codex-box [Codex arguments]
+
+  <launcher> shell                    bash in the same environment
+  <launcher> mounts                   print accessible host paths
+  <launcher> --add-dir PATH            mount extra writable project (repeatable)
+
+Options come from .env next to the script. Override AGENT_BOX_* from the shell:
+  AGENT_BOX_PROFILE=restricted opencode-box
+  AGENT_BOX_DRY_RUN=1 opencode-box
+USAGE
+}
+
+case "$(basename "$0")" in
+  claude-box|agent-claude-box) AGENT=claude ;;
+  antigravity-box) AGENT=antigravity ;;
+  opencode-box) AGENT=opencode ;;
+  codex-box) AGENT=codex ;;
+  *)
+    case "${1:-}" in
+      claude|opencode|codex|antigravity) AGENT="$1"; shift ;;
+      -h|--help|help|'') usage; exit 0 ;;
+      *) die "expected 'claude', 'opencode', 'codex' or 'antigravity'; use --help" ;;
+    esac
+    ;;
+esac
+
+MODE=agent
+case "${1:-}" in
+  -h|--help) usage; exit 0 ;;
+  shell|mounts) MODE="$1"; shift ;;
+esac
+
+# Parse, never source, the optional .env. Explicit non-AGENT_BOX values are
+# passed with `docker -e NAME` (not NAME=value), avoiding secrets in argv.
+BOX_ENV=()
+declare -A FROM_SHELL=()
+while IFS= read -r key; do FROM_SHELL["$key"]=1; done < <(compgen -v AGENT_BOX_ || true)
+if [[ -f "$SCRIPT_DIR/.env" ]]; then
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="$(trim "$line")"
+    [[ -z "$line" || "$line" == \#* ]] && continue
+    line="${line#export }"
+    if [[ "$line" != *=* ]]; then
+      [[ "$line" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || { warn "invalid .env entry ignored"; continue; }
+      case "$line" in
+        HOME|PATH|XDG_*|DOCKER_*|AGENT_BOX_*) warn "reserved or unsupported .env entry: $line"; continue ;;
+      esac
+      if [[ -n "${!line:-}" ]]; then export "$line"; BOX_ENV+=(-e "$line"); fi
+      continue
+    fi
+    key="$(trim "${line%%=*}")"
+    value="$(trim "${line#*=}")"
+    [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || { warn "invalid .env entry ignored"; continue; }
+    value="${value%%[[:space:]]#*}"
+    value="$(trim "$value")"
+    if [[ "$value" =~ ^\"(.*)\"$ || "$value" =~ ^\'(.*)\'$ ]]; then
+      value="${BASH_REMATCH[1]}"
+    fi
+    if [[ "$key" == AGENT_BOX_* ]]; then
+      [[ -n "${FROM_SHELL[$key]:-}" ]] || printf -v "$key" '%s' "$value"
+    else
+      case "$key" in
+        HOME|PATH|XDG_*|DOCKER_*) warn "reserved .env entry ignored: $key"; continue ;;
+      esac
+      export "$key=$(expand_home "$value")"
+      BOX_ENV+=(-e "$key")
+    fi
+  done < "$SCRIPT_DIR/.env"
+fi
+
+CONTEXT="${AGENT_BOX_CONTEXT:-rootless}"
+IMAGE="${AGENT_BOX_IMAGE:-agent-box}"
+STATE_DIR="$(expand_home "${AGENT_BOX_STATE_DIR:-$HOME/.agent-box}")"
+[[ "$STATE_DIR" == /* ]] || die "AGENT_BOX_STATE_DIR must be an absolute path"
+STATE_DIR="$(readlink -m "$STATE_DIR")"
+PROFILE="${AGENT_BOX_PROFILE:-normal}"
+DRY_RUN="${AGENT_BOX_DRY_RUN:-0}"
+NETWORK="${AGENT_BOX_NETWORK:-default}"
+case "$PROFILE" in normal|restricted) ;; *) die "AGENT_BOX_PROFILE must be normal or restricted" ;; esac
+case "$NETWORK" in default|none) ;; *) die "AGENT_BOX_NETWORK must be default or none" ;; esac
+[[ "$DRY_RUN" == 0 || "$DRY_RUN" == 1 ]] || die "AGENT_BOX_DRY_RUN must be 0 or 1"
+BOX_HOME="$STATE_DIR/$AGENT"
+
+check_rw() {
+  local path="$1"
+  case "$path" in
+    /|"$HOME"|"$(dirname "$HOME")") die "refusing broad read-write mount '$path'" ;;
+  esac
+}
+
+ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd -P)"
+ROOT="$(readlink -f "$ROOT")"
+check_rw "$ROOT"
+case "$ROOT" in
+  "$STATE_DIR"|"$STATE_DIR"/*) die "project and agent state must not overlap" ;;
+esac
+case "$STATE_DIR" in
+  "$ROOT"|"$ROOT"/*) die "project and agent state must not overlap" ;;
+esac
+RW_DIRS=("$ROOT")
+ARGS=()
+
+add_project() {
+  local path="$1"
+  [[ "$PROFILE" != restricted ]] || die "--add-dir is disabled in restricted mode"
+  [[ -d "$path" ]] || die "not a directory: '$path'"
+  path="$(readlink -f "$path")"
+  check_rw "$path"
+  RW_DIRS+=("$path")
+  if [[ "$AGENT" == claude ]]; then ARGS+=(--add-dir "$path"); fi
+}
+
+# All launchers accept --add-dir; only Claude Code receives the CLI flag.
+# OpenCode and Codex see the mounted path at its absolute pathname.
+while (( $# )); do
+  case "$1" in
+    --add-dir=*) add_project "${1#--add-dir=}"; shift ;;
+    --add-dir)
+      shift
+      (( $# )) && [[ "$1" != -* ]] || die "--add-dir needs a folder"
+      add_project "$1"
+      shift
+      ;;
+    *) ARGS+=("$1"); shift ;;
+  esac
+done
+
+MOUNT_FILE=""
+if [[ -f "$ROOT/.agent-box.mounts" ]]; then
+  MOUNT_FILE="$ROOT/.agent-box.mounts"
+elif [[ -f "$ROOT/.claude-box.mounts" ]]; then
+  MOUNT_FILE="$ROOT/.claude-box.mounts"
+fi
+
+clean_mount_line() { trim "${1%%#*}"; }
+resolve_mount_path() {
+  local value="$(expand_home "$1")"
+  [[ "$value" == /* ]] || value="$ROOT/$value"
+  [[ -e "$value" ]] || return 1
+  readlink -f "$value"
+}
+
+# Project :rw entries are usable only in normal mode.
+if [[ -n "$MOUNT_FILE" ]]; then
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="$(clean_mount_line "$line")"
+    [[ "$line" == *:rw ]] || continue
+    path="${line%:rw}"
+    if [[ "$PROFILE" == restricted ]]; then
+      warn "ignoring :rw mount in restricted mode: $path"
+      continue
+    fi
+    resolved="$(resolve_mount_path "$path")" || { warn "missing mount: $path"; continue; }
+    [[ -d "$resolved" ]] || { warn "RW mount must be a directory: $path"; continue; }
+    add_project "$resolved"
+  done < "$MOUNT_FILE"
+fi
+
+CFG_RW=()
+CFG_ALIAS=()
+if [[ "$PROFILE" == normal ]]; then
+  IFS=: read -r -a extra_rw <<< "${AGENT_BOX_RW:-}"
+  for path in "${extra_rw[@]}"; do
+    [[ -n "$path" ]] || continue
+    path="$(expand_home "$path")"
+    [[ -d "$path" ]] || { warn "missing AGENT_BOX_RW directory: $path"; continue; }
+    resolved="$(readlink -f "$path")"
+    check_rw "$resolved"
+    CFG_RW+=("$resolved")
+    # Keep paths such as ~/.cache/huggingface usable when they are symlinks.
+    logical="$(cd "$path" && pwd -L)"
+    [[ "$logical" == "$resolved" ]] || CFG_ALIAS+=(-v "$resolved:$logical")
+  done
+elif [[ -n "${AGENT_BOX_RW:-}" ]]; then
+  warn "AGENT_BOX_RW ignored in restricted mode"
+fi
+
+inside_rw() {
+  local candidate="$1" dir
+  for dir in "${RW_DIRS[@]}" "${CFG_RW[@]}"; do
+    [[ "$candidate" == "$dir" || "$candidate" == "$dir"/* ]] && return 0
+  done
+  return 1
+}
+
+declare -A SEEN_RO=()
+RO=()
+add_ro() {
+  local path="$1"
+  [[ -n "$path" && -e "$path" ]] || return 0
+  case "$path" in
+    /|"$HOME"|"$(dirname "$HOME")") warn "refusing broad read-only mount '$path'"; return 0 ;;
+  esac
+  inside_rw "$path" && return 0
+  [[ -n "${SEEN_RO[$path]:-}" ]] && return 0
+  SEEN_RO[$path]=1
+  RO+=(-v "$path:$path:ro")
+}
+
+if [[ "$PROFILE" == normal ]]; then
+  IFS=: read -r -a extra_ro <<< "${AGENT_BOX_RO:-}"
+  for path in "${extra_ro[@]}"; do
+    [[ -n "$path" ]] || continue
+    path="$(expand_home "$path")"
+    [[ -e "$path" ]] || { warn "missing AGENT_BOX_RO path: $path"; continue; }
+    add_ro "$(readlink -f "$path")"
+  done
+  if [[ -n "$MOUNT_FILE" ]]; then
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      line="$(clean_mount_line "$line")"
+      [[ -n "$line" && "$line" != *:rw ]] || continue
+      path="${line%:ro}"
+      resolved="$(resolve_mount_path "$path")" || { warn "missing mount: $path"; continue; }
+      add_ro "$resolved"
+    done < "$MOUNT_FILE"
+  fi
+
+  # Never turn a symlink to a FILE into a mount of its parent directory.
+  # Automatic targets must also fall under explicitly approved roots.
+  if [[ "${AGENT_BOX_AUTO_MOUNTS:-0}" == 1 ]]; then
+    IFS=: read -r -a approved_roots <<< "${AGENT_BOX_AUTO_MOUNT_ROOTS:-}"
+    safe_roots=()
+    for path in "${approved_roots[@]}"; do
+      path="$(expand_home "$path")"
+      [[ -d "$path" ]] && safe_roots+=("$(readlink -f "$path")")
+    done
+    for dir in "${RW_DIRS[@]}"; do
+      while IFS= read -r -d '' link; do
+        target="$(readlink -f "$link" 2>/dev/null)" || continue
+        [[ -e "$target" ]] || continue
+        accepted=0
+        for approved in "${safe_roots[@]}"; do
+          if [[ "$target" == "$approved" || "$target" == "$approved"/* ]]; then
+            accepted=1; break
+          fi
+        done
+        if (( accepted )); then add_ro "$target"
+        else warn "external symlink target not allowlisted: $target"
+        fi
+      done < <(find "$dir" \( -name .git -o -name .venv -o -name node_modules -o -name __pycache__ \) -prune \
+                   -o -type l -print0 2>/dev/null)
+    done
+  fi
+fi
+
+# Optional host Neovim config/plugins are read-only. Do not enable them in the
+# restricted profile, and never overwrite existing files in the box state.
+link_nvim() {
+  local src="$1" destination="$BOX_HOME/$2" real
+  [[ -d "$src" ]] || return 0
+  real="$(readlink -f "$src")"
+  add_ro "$real"
+  [[ "$DRY_RUN" == 1 || "$MODE" == mounts || -e "$destination" || -L "$destination" ]] && return 0
+  mkdir -p "$(dirname "$destination")"
+  ln -s "$real" "$destination"
+}
+if [[ "$PROFILE" == normal && "${AGENT_BOX_NVIM:-1}" == 1 ]]; then
+  link_nvim "${XDG_CONFIG_HOME:-$HOME/.config}/nvim" .config/nvim
+  link_nvim "${XDG_DATA_HOME:-$HOME/.local/share}/nvim" .local/share/nvim
+fi
+
+INSTRUCTION_FILE="$SCRIPT_DIR/box-${AGENT}.md"
+if [[ "$MODE" == mounts ]]; then
+  printf 'Agent: %s  Profile: %s  Network: %s\n' "$AGENT" "$PROFILE" "$NETWORK"
+  printf 'Read-write:\n'
+  for path in "${RW_DIRS[@]}"; do printf '  %s\n' "$path"; done
+  for path in "${CFG_RW[@]}"; do printf '  %s (extra RW)\n' "$path"; done
+  printf '  %s (agent state, as /box)\n' "$BOX_HOME"
+  printf 'Read-only:\n'
+  for (( i=1; i<${#RO[@]}; i+=2 )); do printf '  %s\n' "${RO[i]%%:*}"; done
+  if [[ -f "$INSTRUCTION_FILE" ]]; then printf '  %s (global agent instructions)\n' "$INSTRUCTION_FILE"; fi
+  printf 'Environment forwarded: '
+  if [[ "$PROFILE" == restricted ]]; then printf '(none)\n'
+  else
+    for (( i=1; i<${#BOX_ENV[@]}; i+=2 )); do printf '%s ' "${BOX_ENV[i]}"; done
+    printf '\n'
+  fi
+  printf 'Other host paths are not mounted. Outbound network is %s.\n' "$NETWORK"
+  exit 0
+fi
+
+if [[ "$DRY_RUN" != 1 ]]; then
+  docker context inspect "$CONTEXT" >/dev/null 2>&1 || die "Docker context '$CONTEXT' not found"
+  info="$(docker --context "$CONTEXT" info --format '{{json .SecurityOptions}}' 2>/dev/null)" \
+    || die "cannot inspect Docker daemon '$CONTEXT'"
+  [[ "$info" == *rootless* ]] || die "refusing non-rootless Docker daemon '$CONTEXT'"
+  mkdir -p -m 700 "$BOX_HOME"
+  chmod 700 "$BOX_HOME"
+  case "$AGENT" in
+    claude) mkdir -p "$BOX_HOME/.claude" ;;
+    opencode) mkdir -p "$BOX_HOME/.config/opencode" ;;
+    codex) mkdir -p "$BOX_HOME/.codex" ;;
+    antigravity) mkdir -p "$BOX_HOME/.gemini/antigravity-cli" ;;
+  esac
+fi
+
+RW=()
+for path in "${RW_DIRS[@]}" "${CFG_RW[@]}"; do RW+=(-v "$path:$path"); done
+RW+=("${CFG_ALIAS[@]}")
+
+EXTRA=()
+if [[ -n "${AGENT_BOX_GPUS:-}" ]]; then EXTRA+=(--gpus "$AGENT_BOX_GPUS"); fi
+if [[ -n "${AGENT_BOX_MEMORY:-}" ]]; then EXTRA+=(--memory "$AGENT_BOX_MEMORY"); fi
+[[ -t 0 && -t 1 ]] && EXTRA+=(-it)
+for path in "${RW_DIRS[@]}"; do
+  [[ -d "$path/.venv" ]] && EXTRA+=(--mount "type=tmpfs,destination=$path/.venv")
+done
+
+if [[ -f "$INSTRUCTION_FILE" ]]; then
+  if [[ "$AGENT" == claude ]]; then
+    EXTRA+=(-v "$INSTRUCTION_FILE:/box/.claude/CLAUDE.md:ro")
+  elif [[ "$AGENT" == opencode ]]; then
+    EXTRA+=(-v "$INSTRUCTION_FILE:/box/.config/opencode/AGENTS.md:ro")
+  elif [[ "$AGENT" == codex ]]; then
+    EXTRA+=(-v "$INSTRUCTION_FILE:/box/.codex/AGENTS.md:ro")
+  else
+    EXTRA+=(-v "$INSTRUCTION_FILE:/box/.gemini/AGENTS.md:ro")
+  fi
+fi
+
+# Pass identity without mounting ~/.gitconfig, which may contain credentials.
+if [[ "${AGENT_BOX_GIT_IDENTITY:-1}" == 1 ]]; then
+  git_name="$(git config --get user.name 2>/dev/null || true)"
+  git_email="$(git config --get user.email 2>/dev/null || true)"
+  if [[ -n "$git_name" && -n "$git_email" ]]; then
+    export GIT_AUTHOR_NAME="$git_name" GIT_COMMITTER_NAME="$git_name"
+    export GIT_AUTHOR_EMAIL="$git_email" GIT_COMMITTER_EMAIL="$git_email"
+    EXTRA+=(-e GIT_AUTHOR_NAME -e GIT_COMMITTER_NAME -e GIT_AUTHOR_EMAIL -e GIT_COMMITTER_EMAIL)
+  fi
+fi
+
+if [[ "$MODE" == shell ]]; then
+  CMD=(bash)
+elif [[ "$AGENT" == antigravity ]]; then
+  CMD=(agy "${ARGS[@]}")
+else
+  CMD=("$AGENT" "${ARGS[@]}")
+fi
+
+DOCKER=(docker --context "$CONTEXT" run --rm --init
+  --security-opt no-new-privileges
+  --cap-drop ALL
+  --pids-limit "${AGENT_BOX_PIDS_LIMIT:-256}"
+  --network "$NETWORK"
+  --hostname "${AGENT}-box"
+  -e HOME=/box
+  -e TERM="${TERM:-xterm-256color}"
+  -e COLORTERM="${COLORTERM:-}"
+  -e UV_CACHE_DIR=/box/.cache/uv)
+if [[ "$AGENT" == claude ]]; then DOCKER+=(-e IS_SANDBOX=1); fi
+if [[ "$PROFILE" == normal ]]; then DOCKER+=("${BOX_ENV[@]}"); fi
+if [[ "$AGENT" == codex ]]; then
+  # Pass last so a forwarded CODEX_HOME cannot relocate Codex credentials.
+  DOCKER+=(-e CODEX_HOME=/box/.codex)
+elif [[ "$AGENT" == antigravity ]]; then
+  # Headless Linux containers generally have no persistent Secret Service keyring.
+  # Keep OAuth tokens in this agent's private, persisted /box/.gemini instead.
+  # This is less secure than an encrypted host keyring; protect state files.
+  DOCKER+=(-e GEMINI_FORCE_FILE_STORAGE=true)
+fi
+DOCKER+=(-v "$BOX_HOME:/box" "${RW[@]}" -w "$(pwd -P)" "${RO[@]}" "${EXTRA[@]}" "$IMAGE" "${CMD[@]}")
+
+if [[ "$DRY_RUN" == 1 ]]; then
+  printf '%q ' "${DOCKER[@]}"
+  printf '\n'
+else
+  exec "${DOCKER[@]}"
+fi
