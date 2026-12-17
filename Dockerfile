@@ -33,15 +33,15 @@ RUN ln -s /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
  && npm install --global @openai/codex@latest \
  && npm cache clean --force
 
-# Google Antigravity's official Linux CLI. The installer places `agy` in
-# ~/.local/bin; copy to a global path before clearing the image build home.
-# --skip-* flags keep an installer from modifying shell aliases or PATH.
+# Google Antigravity's official Linux CLI, installed straight into a global
+# path with --dir. The installer stages under /root/.cache and runs
+# `agy install`, which may write to /root; clear that build home afterwards
+# (the container runs with HOME=/box).
 RUN curl -fsSL https://antigravity.google/cli/install.sh -o /tmp/agy-install.sh \
- && bash /tmp/agy-install.sh --skip-aliases --skip-path \
- && test -x /root/.local/bin/agy \
- && cp -L /root/.local/bin/agy /usr/local/bin/agy \
+ && bash /tmp/agy-install.sh --dir /usr/local/bin \
+ && test -x /usr/local/bin/agy \
  && rm -f /tmp/agy-install.sh \
- && rm -rf /root/.gemini /root/.local/bin/agy
+ && rm -rf /root/.gemini /root/.cache/antigravity /root/.local /root/.antigravity
 ENV AGY_CLI_DISABLE_AUTO_UPDATE=true
 
 # Neovim for editing prompts in the container. Optional host config is mounted
