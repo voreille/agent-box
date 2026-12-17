@@ -168,7 +168,8 @@ working subdirectory and relative symlinks.
 | `~/.agent-box/codex` | Read/write, visible as `/box` to Codex |
 | `~/.agent-box/antigravity` | Read/write, visible as `/box` to Antigravity |
 | Repo `.venv` | Masked with empty tmpfs (host `.venv` is untouched) |
-| Explicit `.agent-box.mounts` entries | Read-only, unless `:rw` in normal mode |
+| Repo `.git/hooks`, `.git/config` | Read-only (`AGENT_BOX_PROTECT_GIT=0` to allow writes) |
+| Entries in the project's mounts file |  Read-only, unless `:rw` in normal mode |
 | Extra directories, auto-discovered symlinks | **Not accessible by default** |
 | Host home, SSH keys, Git credentials, Docker socket | Not mounted |
 
@@ -178,8 +179,11 @@ This follows the original `claude-box` approach.
 
 ## Additional data directories
 
-To make data available in one project, create `.agent-box.mounts` at the Git
-root. One path per line; paths are relative to that root unless absolute:
+To make data available in one project, list it in that project's mounts file.
+It lives in the agent state, **outside the project**, so an agent cannot edit
+it to widen its own access at the next launch. Run `<launcher> mounts` in the
+project to print its path, e.g. `~/.agent-box/mounts/my-project-1a2b3c4d.mounts`.
+One path per line; paths are relative to the Git root unless absolute:
 
 ```text
 ../another-project               # read-only
@@ -187,8 +191,8 @@ root. One path per line; paths are relative to that root unless absolute:
 ../related-project:rw            # writable (normal profile only)
 ```
 
-If `.agent-box.mounts` does not exist, the launcher will also recognize your
-existing `.claude-box.mounts` for a smoother migration. Check effective
+A `.agent-box.mounts` or `.claude-box.mounts` file inside the project is
+ignored with a warning: review it, then copy it to the path above. Check effective
 permissions using `agent-claude-box mounts`, `opencode-box mounts`, `codex-box mounts`,
 or `antigravity-box mounts`.
 
@@ -204,6 +208,13 @@ HF_HOME=~/.cache/huggingface
 stores if the model provider is not authorized to receive that information.
 The Hugging Face cache can contain an authentication token.
 
+Whatever the source (mounts file, `.env`, `--add-dir`, symlinks), the launcher
+refuses credential stores such as `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`,
+`~/.docker`, `~/.config/gh` and `~/.git-credentials`, and any folder that
+contains one. Extra **writable** mounts are also refused for host config and
+startup paths (`~/.config`, `~/.local`, `~/bin`, shell rc files, `/etc`, `/usr`,
+the agent state and the launcher folder), since writes there would run on the host.
+
 ### Automatic symlinks: opt-in with an allowlist
 
 Unlike the original `claude-box`, external symlinks are **not** mounted
@@ -216,7 +227,7 @@ AGENT_BOX_AUTO_MOUNT_ROOTS=/mnt/nas6:/mnt/nas7
 
 Symlink targets outside those roots are skipped with a warning. If a symlink
 targets an individual file, only that **file** is mounted read-only, not its
-entire parent directory. You can always use `.agent-box.mounts` for explicit
+entire parent directory. You can always use the mounts file for explicit
 paths instead.
 
 ## Normal and restricted profiles
@@ -228,7 +239,7 @@ capabilities, a PID limit and a private agent home.
 |---|---|---|
 | Current project RW | Yes | Yes |
 | Extra CLI `--add-dir` | Yes | Rejected |
-| `.agent-box.mounts`, `AGENT_BOX_RO/RW` | Yes | Ignored |
+| Mounts file, `AGENT_BOX_RO/RW` | Yes | Ignored |
 | Automatic allowlisted symlink mounts | Optional | Disabled |
 | Host Neovim config/plugins | Optional, RO | Disabled |
 | Extra forwarded environment variables | Explicit opt-in | Disabled |
@@ -299,6 +310,11 @@ no Docker required. It does not replace existing commands.
 
 - **Always inspect `mounts`** when changing data mounts. The current project
   (including `.git`) is intentionally writable and can be deleted or modified.
+  `.git/hooks` and `.git/config` are read-only in the box, because they would run
+  on the host at your next `git` command; so `git remote add` and other config
+  changes fail inside the box. Submodule configs under `.git/modules` are not
+  covered. Review unexpected changes to other files, such as a `Makefile` or
+  `.envrc`, before running them on the host.
 - This tool explicitly **refuses rootful Docker daemons**. It also refuses
   mounting `/`, your home directory, or its parent as an entire host mount.
 - No container is an absolute kernel-level security boundary; update your host

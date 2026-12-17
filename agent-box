@@ -112,11 +112,39 @@ case "$NETWORK" in default|none) ;; *) die "AGENT_BOX_NETWORK must be default or
 [[ "$DRY_RUN" == 0 || "$DRY_RUN" == 1 ]] || die "AGENT_BOX_DRY_RUN must be 0 or 1"
 BOX_HOME="$STATE_DIR/$AGENT"
 
+under() { [[ "$1" == "$2" || "$1" == "$2"/* ]]; }
+# Credential stores are never mounted, nor any folder that contains them.
+SECRET_DIRS=()
+for path in .ssh .gnupg .aws .azure .kube .docker .netrc .git-credentials .password-store \
+            .config/gh .config/gcloud .local/share/keyrings; do
+  SECRET_DIRS+=("$(readlink -m "$HOME/$path")")
+done
+# Writes here would run on the host later, so extra mounts never make them writable.
+HOST_EXEC_DIRS=("$STATE_DIR" "$SCRIPT_DIR" /etc /usr /bin /sbin /lib /boot)
+for path in .config .local bin .bashrc .bash_profile .profile .zshrc .zprofile .zshenv; do
+  HOST_EXEC_DIRS+=("$(readlink -m "$HOME/$path")")
+done
+touches() {
+  local path="$1" dir
+  shift
+  for dir in "$@"; do
+    if under "$path" "$dir" || under "$dir" "$path"; then return 0; fi
+  done
+  return 1
+}
+
+# check_rw PATH [extra]: the project root itself may be e.g. a dotfiles repo,
+# but extra writable mounts must stay clear of host startup/config paths.
 check_rw() {
   local path="$1"
   case "$path" in
     /|"$HOME"|"$(dirname "$HOME")") die "refusing broad read-write mount '$path'" ;;
   esac
+  touches "$path" "${SECRET_DIRS[@]}" && die "refusing mount touching credentials '$path'"
+  if [[ "${2:-}" == extra ]] && touches "$path" "${HOST_EXEC_DIRS[@]}"; then
+    die "refusing read-write mount of host config or state '$path'"
+  fi
+  return 0
 }
 
 ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd -P)"
@@ -136,7 +164,7 @@ add_project() {
   [[ "$PROFILE" != restricted ]] || die "--add-dir is disabled in restricted mode"
   [[ -d "$path" ]] || die "not a directory: '$path'"
   path="$(readlink -f "$path")"
-  check_rw "$path"
+  check_rw "$path" extra
   RW_DIRS+=("$path")
   if [[ "$AGENT" == claude ]]; then ARGS+=(--add-dir "$path"); fi
 }
@@ -156,11 +184,14 @@ while (( $# )); do
   esac
 done
 
-MOUNT_FILE=""
-if [[ -f "$ROOT/.agent-box.mounts" ]]; then
-  MOUNT_FILE="$ROOT/.agent-box.mounts"
-elif [[ -f "$ROOT/.claude-box.mounts" ]]; then
-  MOUNT_FILE="$ROOT/.claude-box.mounts"
+# The per-project mounts list lives in agent state, outside every container
+# mount: a file inside the project could be edited by the agent to widen its
+# own access at the next launch.
+MOUNT_FILE="$STATE_DIR/mounts/$(basename "$ROOT")-$(printf '%s' "$ROOT" | sha1sum | cut -c1-8).mounts"
+if [[ ! -f "$MOUNT_FILE" ]]; then
+  for legacy in .agent-box.mounts .claude-box.mounts; do
+    [[ -f "$ROOT/$legacy" ]] && warn "ignoring agent-writable $ROOT/$legacy; review it, then copy it to $MOUNT_FILE"
+  done
 fi
 
 clean_mount_line() { trim "${1%%#*}"; }
@@ -172,7 +203,7 @@ resolve_mount_path() {
 }
 
 # Project :rw entries are usable only in normal mode.
-if [[ -n "$MOUNT_FILE" ]]; then
+if [[ -f "$MOUNT_FILE" ]]; then
   while IFS= read -r line || [[ -n "$line" ]]; do
     line="$(clean_mount_line "$line")"
     [[ "$line" == *:rw ]] || continue
@@ -196,7 +227,7 @@ if [[ "$PROFILE" == normal ]]; then
     path="$(expand_home "$path")"
     [[ -d "$path" ]] || { warn "missing AGENT_BOX_RW directory: $path"; continue; }
     resolved="$(readlink -f "$path")"
-    check_rw "$resolved"
+    check_rw "$resolved" extra
     CFG_RW+=("$resolved")
     # Keep paths such as ~/.cache/huggingface usable when they are symlinks.
     logical="$(cd "$path" && pwd -L)"
@@ -222,6 +253,9 @@ add_ro() {
   case "$path" in
     /|"$HOME"|"$(dirname "$HOME")") warn "refusing broad read-only mount '$path'"; return 0 ;;
   esac
+  if touches "$path" "${SECRET_DIRS[@]}"; then
+    warn "refusing mount touching credentials '$path'"; return 0
+  fi
   inside_rw "$path" && return 0
   [[ -n "${SEEN_RO[$path]:-}" ]] && return 0
   SEEN_RO[$path]=1
@@ -236,7 +270,7 @@ if [[ "$PROFILE" == normal ]]; then
     [[ -e "$path" ]] || { warn "missing AGENT_BOX_RO path: $path"; continue; }
     add_ro "$(readlink -f "$path")"
   done
-  if [[ -n "$MOUNT_FILE" ]]; then
+  if [[ -f "$MOUNT_FILE" ]]; then
     while IFS= read -r line || [[ -n "$line" ]]; do
       line="$(clean_mount_line "$line")"
       [[ -n "$line" && "$line" != *:rw ]] || continue
@@ -290,6 +324,25 @@ if [[ "$PROFILE" == normal && "${AGENT_BOX_NVIM:-1}" == 1 ]]; then
   link_nvim "${XDG_DATA_HOME:-$HOME/.local/share}/nvim" .local/share/nvim
 fi
 
+# Git hooks and config in a writable .git would run on the host at the next
+# host git command, so they stay read-only in the box (AGENT_BOX_PROTECT_GIT=0
+# to allow). Submodule configs under .git/modules are not covered.
+GIT_RO=()
+if [[ "${AGENT_BOX_PROTECT_GIT:-1}" == 1 ]]; then
+  for dir in "${RW_DIRS[@]}" "${CFG_RW[@]}"; do
+    [[ -d "$dir/.git" && ! -L "$dir/.git" ]] || continue
+    if [[ ! -e "$dir/.git/hooks" && "$DRY_RUN" != 1 && "$MODE" != mounts ]]; then
+      mkdir "$dir/.git/hooks"
+    fi
+    for item in hooks config; do
+      item="$dir/.git/$item"
+      if [[ -L "$item" ]]; then warn "not protecting symlinked $item"
+      elif [[ -e "$item" ]]; then GIT_RO+=(-v "$item:$item:ro")
+      fi
+    done
+  done
+fi
+
 INSTRUCTION_FILE="$SCRIPT_DIR/box-${AGENT}.md"
 if [[ "$MODE" == mounts ]]; then
   printf 'Agent: %s  Profile: %s  Network: %s\n' "$AGENT" "$PROFILE" "$NETWORK"
@@ -299,12 +352,16 @@ if [[ "$MODE" == mounts ]]; then
   printf '  %s (agent state, as /box)\n' "$BOX_HOME"
   printf 'Read-only:\n'
   for (( i=1; i<${#RO[@]}; i+=2 )); do printf '  %s\n' "${RO[i]%%:*}"; done
+  for (( i=1; i<${#GIT_RO[@]}; i+=2 )); do printf '  %s (git, protected)\n' "${GIT_RO[i]%%:*}"; done
   if [[ -f "$INSTRUCTION_FILE" ]]; then printf '  %s (global agent instructions)\n' "$INSTRUCTION_FILE"; fi
   printf 'Environment forwarded: '
   if [[ "$PROFILE" == restricted ]]; then printf '(none)\n'
   else
     for (( i=1; i<${#BOX_ENV[@]}; i+=2 )); do printf '%s ' "${BOX_ENV[i]}"; done
     printf '\n'
+  fi
+  if [[ -f "$MOUNT_FILE" ]]; then printf 'Mounts file: %s\n' "$MOUNT_FILE"
+  else printf 'Mounts file: %s (not created)\n' "$MOUNT_FILE"
   fi
   printf 'Other host paths are not mounted. Outbound network is %s.\n' "$NETWORK"
   exit 0
@@ -389,7 +446,7 @@ elif [[ "$AGENT" == antigravity ]]; then
   # This is less secure than an encrypted host keyring; protect state files.
   DOCKER+=(-e GEMINI_FORCE_FILE_STORAGE=true)
 fi
-DOCKER+=(-v "$BOX_HOME:/box" "${RW[@]}" -w "$(pwd -P)" "${RO[@]}" "${EXTRA[@]}" "$IMAGE" "${CMD[@]}")
+DOCKER+=(-v "$BOX_HOME:/box" "${RW[@]}" -w "$(pwd -P)" "${RO[@]}" "${GIT_RO[@]}" "${EXTRA[@]}" "$IMAGE" "${CMD[@]}")
 
 if [[ "$DRY_RUN" == 1 ]]; then
   printf '%q ' "${DOCKER[@]}"

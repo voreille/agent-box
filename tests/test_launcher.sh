@@ -74,12 +74,47 @@ if AGENT_BOX_PROFILE=restricted launch opencode --add-dir "$TMP/other" >/dev/nul
   exit 1
 fi
 
+# A mounts file inside the (agent-writable) project is ignored.
 printf '../other:rw\n' > "$TMP/project/.agent-box.mounts"
+out="$(launch opencode mounts 2>"$TMP/err")"
+excludes "$out" "$TMP/other"
+contains "$(cat "$TMP/err")" "ignoring agent-writable"
+rm "$TMP/project/.agent-box.mounts"
+
+# The real mounts file lives in agent state, named after the project root.
+MOUNT_FILE="$TMP/state/mounts/project-$(printf '%s' "$TMP/project" | sha1sum | cut -c1-8).mounts"
+mkdir -p "$TMP/state/mounts"
+printf '../other:rw\n' > "$MOUNT_FILE"
 out="$(AGENT_BOX_PROFILE=restricted launch opencode mounts 2>/dev/null)"
 excludes "$out" "$TMP/other"
 
 out="$(launch opencode mounts)"
 contains "$out" "$TMP/other"
+contains "$out" "Mounts file: $MOUNT_FILE"
+
+# Credential stores and host config are refused, whatever the source.
+mkdir -p "$TMP/home/.ssh" "$TMP/home/.config/autostart"
+printf '%s\n' "$TMP/home/.ssh" "$TMP/home" > "$MOUNT_FILE"
+out="$(HOME="$TMP/home" launch opencode mounts 2>/dev/null)"
+excludes "$out" "$TMP/home"
+printf '%s:rw\n' "$TMP/home/.config/autostart" > "$MOUNT_FILE"
+if HOME="$TMP/home" launch opencode mounts >/dev/null 2>&1; then
+  printf 'Writable mount of host config was allowed\n' >&2
+  exit 1
+fi
+if HOME="$TMP/home" launch opencode --add-dir "$TMP/home/.ssh" mounts >/dev/null 2>&1; then
+  printf -- '--add-dir of a credential store was allowed\n' >&2
+  exit 1
+fi
+rm "$MOUNT_FILE"
+
+# Git hooks and config stay read-only inside the box.
+out="$(launch opencode mounts)"
+contains "$out" "$TMP/project/.git/config (git, protected)"
+out="$(AGENT_BOX_DRY_RUN=1 launch opencode)"
+contains "$out" "$TMP/project/.git/config:$TMP/project/.git/config:ro"
+out="$(AGENT_BOX_PROTECT_GIT=0 AGENT_BOX_DRY_RUN=1 launch opencode)"
+excludes "$out" ".git/config:ro"
 
 mkdir -p "$TMP/launcher-copy"
 cp "$SCRIPT" "$TMP/launcher-copy/agent-box"
@@ -96,8 +131,6 @@ for name in claude opencode codex; do
   out="$(cd "$TMP/project" && env AGENT_BOX_DRY_RUN=1 AGENT_BOX_NVIM=0 AGENT_BOX_STATE_DIR="$TMP/state" "$TMP/${name}-box")"
   contains "$out" "$name "
 done
-
-printf 'All launcher tests passed.\n'
 
 # Antigravity uses the official binary and its own Google state mount.
 out="$(AGENT_BOX_DRY_RUN=1 launch antigravity -p 'Explain this repo')"
@@ -130,4 +163,4 @@ contains "$out" "original-claude-box"
 [[ "$(readlink -f "$TMP/test-home/bin/agent-claude-box")" == "$TMP/installer/agent-box" ]] || exit 1
 [[ "$(readlink -f "$TMP/test-home/bin/antigravity-box")" == "$TMP/installer/agent-box" ]] || exit 1
 
-printf 'Antigravity and legacy Claude compatibility tests passed.\n'
+printf 'All launcher tests passed.\n'
