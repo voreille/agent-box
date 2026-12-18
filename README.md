@@ -250,6 +250,10 @@ capabilities, a PID limit and a private agent home.
 an anti-exfiltration mode**: an agent can still read the project and its saved
 provider credentials, and it still needs internet for remote LLMs. For fully
 offline use, set `AGENT_BOX_NETWORK=none`, but remote model APIs won't work.
+To use a local model server without internet, put the server on an internal
+Docker network (`internal: true` in Compose) and set `AGENT_BOX_NETWORK` to that
+network's name: the agent then reaches only containers on it. The launcher
+checks that the network exists and warns if it is not internal.
 To limit an online agent to approved destinations, you need a separate network
 egress policy/proxy rather than just Docker's default network.
 
@@ -325,7 +329,8 @@ no Docker required. It does not replace existing commands.
   Linux may be version-dependent.
 - Tool prompts and external model requests can disclose visible files.
 - `--network none` blocks remote LLM APIs; it is useful only with an entirely
-  local/in-container workflow.
+  local/in-container workflow, or use a named internal network shared with a
+  local model server (`AGENT_BOX_NETWORK=<name>`).
 - For genuinely untrusted code, high-value credentials, or sensitive patient
   data, prefer a separate VM/account plus an approved model endpoint and a
   network egress policy.

@@ -108,7 +108,13 @@ PROFILE="${AGENT_BOX_PROFILE:-normal}"
 DRY_RUN="${AGENT_BOX_DRY_RUN:-0}"
 NETWORK="${AGENT_BOX_NETWORK:-default}"
 case "$PROFILE" in normal|restricted) ;; *) die "AGENT_BOX_PROFILE must be normal or restricted" ;; esac
-case "$NETWORK" in default|none) ;; *) die "AGENT_BOX_NETWORK must be default or none" ;; esac
+# default, none, or a named Docker network (e.g. an internal one shared with a
+# local model server). host would bypass the container's network isolation.
+case "$NETWORK" in
+  default|none) ;;
+  host) die "AGENT_BOX_NETWORK=host is not allowed; use default, none or a named network" ;;
+  *) [[ "$NETWORK" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || die "invalid AGENT_BOX_NETWORK '$NETWORK'" ;;
+esac
 [[ "$DRY_RUN" == 0 || "$DRY_RUN" == 1 ]] || die "AGENT_BOX_DRY_RUN must be 0 or 1"
 BOX_HOME="$STATE_DIR/$AGENT"
 
@@ -363,7 +369,12 @@ if [[ "$MODE" == mounts ]]; then
   if [[ -f "$MOUNT_FILE" ]]; then printf 'Mounts file: %s\n' "$MOUNT_FILE"
   else printf 'Mounts file: %s (not created)\n' "$MOUNT_FILE"
   fi
-  printf 'Other host paths are not mounted. Outbound network is %s.\n' "$NETWORK"
+  case "$NETWORK" in
+    default) network_note='open (Docker default network)' ;;
+    none) network_note='disabled' ;;
+    *) network_note="limited to Docker network '$NETWORK' (no internet if it is internal)" ;;
+  esac
+  printf 'Other host paths are not mounted. Network: %s.\n' "$network_note"
   exit 0
 fi
 
@@ -372,6 +383,11 @@ if [[ "$DRY_RUN" != 1 ]]; then
   info="$(docker --context "$CONTEXT" info --format '{{json .SecurityOptions}}' 2>/dev/null)" \
     || die "cannot inspect Docker daemon '$CONTEXT'"
   [[ "$info" == *rootless* ]] || die "refusing non-rootless Docker daemon '$CONTEXT'"
+  if [[ "$NETWORK" != default && "$NETWORK" != none ]]; then
+    internal="$(docker --context "$CONTEXT" network inspect -f '{{.Internal}}' "$NETWORK" 2>/dev/null)" \
+      || die "Docker network '$NETWORK' not found; start the service that creates it first"
+    [[ "$internal" == true ]] || warn "network '$NETWORK' is not internal: it has internet access"
+  fi
   mkdir -p -m 700 "$BOX_HOME"
   chmod 700 "$BOX_HOME"
   case "$AGENT" in

@@ -152,6 +152,18 @@ for name in antigravity agent-claude; do
   fi
 done
 
+# A named network is passed through; host and malformed names are refused.
+out="$(AGENT_BOX_NETWORK=llm-net AGENT_BOX_DRY_RUN=1 launch opencode)"
+contains "$out" "--network llm-net"
+out="$(AGENT_BOX_NETWORK=llm-net launch opencode mounts)"
+contains "$out" "limited to Docker network 'llm-net'"
+for bad in host 'bad;name' container:abc; do
+  if AGENT_BOX_NETWORK="$bad" AGENT_BOX_DRY_RUN=1 launch opencode >/dev/null 2>&1; then
+    printf 'Expected AGENT_BOX_NETWORK=%s to be refused\n' "$bad" >&2
+    exit 1
+  fi
+done
+
 # --links-only installer must not replace a pre-existing legacy ~/bin/claude-box.
 mkdir -p "$TMP/test-home/bin" "$TMP/installer"
 printf '#!/bin/sh\necho original-claude-box\n' > "$TMP/test-home/bin/claude-box"
